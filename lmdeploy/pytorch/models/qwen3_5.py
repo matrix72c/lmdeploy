@@ -41,7 +41,7 @@ from lmdeploy.vl.constants import Modality
 
 from .patch import add_prefix, get_build_model_context
 from .qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding as Qwen3_5VisionRotaryEmbedding
-from .qwen2_5_vl import Qwen2_5_VLVisionAttention as Qwen3_5VisionAttention
+from .qwen2_5_vl import Qwen2_5_VLVisionAttention
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5InputProcessor
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import DeployModelMixinV1, vlm_model
@@ -118,6 +118,35 @@ class Qwen3_5VisionMLP(nn.Module):
         return self.linear_fc2(self.act(self.linear_fc1(x)))
 
 
+class Qwen3_5VisionAttention(Qwen2_5_VLVisionAttention):
+
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                max_seqlen: int | None = None) -> torch.Tensor:
+        if max_seqlen is None:
+            return super().forward(hidden_states, cu_seqlens, rotary_pos_emb)
+
+        from lmdeploy.pytorch.kernels.cuda import apply_rotary_pos_emb
+        from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_varlen_func
+
+        q, k, v = self.qkv.split_qkv(self.qkv(hidden_states))
+        # Round each FP32 product before addition, as in eager vision RoPE.
+        q, k = apply_rotary_pos_emb(q, k, *rotary_pos_emb, enable_fp32_compute=True, enable_fp_fusion=False)
+        output = flash_attn_varlen_func(q,
+                                        k,
+                                        v,
+                                        cu_seqlens_q=cu_seqlens,
+                                        cu_seqlens_k=cu_seqlens,
+                                        max_seqlen_q=max_seqlen,
+                                        max_seqlen_k=max_seqlen,
+                                        softmax_scale=self.head_dim**-0.5,
+                                        causal=False,
+                                        num_splits=1)
+        return self.proj(output.reshape(hidden_states.size(0), -1))
+
+
 class Qwen3_5VisionBlock(nn.Module):
     """Vision block."""
 
@@ -139,11 +168,13 @@ class Qwen3_5VisionBlock(nn.Module):
     def forward(self,
                 hidden_states: torch.Tensor,
                 cu_seqlens: torch.Tensor,
-                rotary_pos_emb: torch.Tensor | None = None) -> torch.Tensor:
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                max_seqlen: int | None = None) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
+            max_seqlen=max_seqlen,
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
@@ -316,15 +347,26 @@ class Qwen3_5VisionModel(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor, rotary_pos_emb: torch.Tensor,
-                pos_embeds: torch.Tensor) -> torch.Tensor:
-        """forward."""
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                pos_embeds: torch.Tensor,
+                grid_thw: torch.Tensor | None = None) -> torch.Tensor:
+        max_seqlen = None
+        if getattr(self.config, 'use_fa3', False):
+            # Each frame is a separate sequence; grid_thw is still on the CPU.
+            max_seqlen = int(grid_thw[:, 1:].prod(-1).max())
+        else:
+            cos, sin = rotary_pos_emb
+            rotary_pos_emb = cos.to(hidden_states.dtype), sin.to(hidden_states.dtype)
+
         hidden_states = self.patch_embed(hidden_states)
         hidden_states = hidden_states + pos_embeds
         cu_seqlens = torch.nn.functional.pad(cu_seqlens, (1, 0), value=0)
 
-        for _, blk in enumerate(self.blocks):
-            hidden_states = blk(hidden_states, cu_seqlens=cu_seqlens, rotary_pos_emb=rotary_pos_emb)
+        for blk in self.blocks:
+            hidden_states = blk(hidden_states, cu_seqlens, rotary_pos_emb, max_seqlen=max_seqlen)
 
         hidden_states = self.merger(hidden_states)
 
@@ -1001,13 +1043,13 @@ class Qwen3_5Model(nn.Module):
             if pixel_values is not None:
                 dtype = inputs_embeds.dtype
                 pixel_values = pixel_values.to(dtype)
-                vis_pos_emb = (vis_pos_emb[0].to(dtype), vis_pos_emb[1].to(dtype))
 
                 # get image embeds and deepstack visual embeds
                 image_embeds = self.visual(pixel_values,
                                            cu_seqlens=vis_cu_seqlens,
                                            rotary_pos_emb=vis_pos_emb,
-                                           pos_embeds=pos_embeds)
+                                           pos_embeds=pos_embeds,
+                                           grid_thw=grid_thw)
 
                 # split image embeds per sample
                 split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
