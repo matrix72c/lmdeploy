@@ -689,11 +689,20 @@ class GenerateReqFlatMetaOutput(GenerateReqMetaOutput):
     output_top_logprobs_b64: str | None = None  # float32 '<f4'
 
 
+# Only the first prepared response carries a digest. Keep all other wire shapes unchanged.
+class GenerateReqPreparedMetaOutput(GenerateReqMetaOutput):
+    input_digest: str
+
+
+class GenerateReqPreparedFlatMetaOutput(GenerateReqFlatMetaOutput):
+    input_digest: str
+
+
 # /generate output
 class GenerateReqOutput(BaseModel):
     text: str
     output_ids: list[int]
-    # SerializeAsAny keeps the fields of GenerateReqFlatMetaOutput.
+    # SerializeAsAny preserves flat logprobs and prepared input digests.
     meta_info: SerializeAsAny[GenerateReqMetaOutput]
     # PD prefill (``with_cache``): engine session owning the cache, its
     # blocks and the sampled first token, as passed to ``MigrationRequest``.

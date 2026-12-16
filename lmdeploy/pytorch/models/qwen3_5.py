@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
 
@@ -1090,6 +1091,31 @@ class Qwen3_5Model(nn.Module):
         return self.language_model.get_input_embeddings()
 
 
+class Qwen3_5WeightCoverage:
+    """Parameter shards written on this rank, against every shard the model
+    reads.
+
+    ``required`` maps each parameter name to the shard ids its loader takes (``None`` for a parameter loaded whole).
+    """
+
+    def __init__(self, required: dict[str, tuple[Any, ...]]):
+        self.required = required
+        self.loaded: set[tuple[str, Any]] = set()
+
+    def add(self, name: str, shard_id: Any = None):
+        self.loaded.add((name, shard_id))
+
+    def missing(self) -> list[str]:
+        """Names of parameters with an unwritten shard, with the shard ids
+        when the parameter is stacked."""
+        out = []
+        for name, shards in self.required.items():
+            lacking = [shard for shard in shards if (name, shard) not in self.loaded]
+            if lacking:
+                out.append(name if lacking == [None] else f'{name}{lacking}')
+        return out
+
+
 class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCudaGraphMixin):
     """ModelForCausalLM."""
 
@@ -1104,6 +1130,18 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             'up_proj',
         ],
     }
+
+    # modify from vllm
+    stacked_params_mapping = [
+        # (param_name, shard_name, shard_id)
+        ('.qkv_proj', '.q_proj', 'q'),
+        ('.qkv_proj', '.k_proj', 'k'),
+        ('.qkv_proj', '.v_proj', 'v'),
+        ('.gate_up_proj', '.gate_proj', 0),
+        ('.gate_up_proj', '.up_proj', 1),
+        ('.in_proj_ba', '.in_proj_b', 'b'),
+        ('.in_proj_ba', '.in_proj_a', 'a'),
+    ]
 
     def __init__(self,
                  config: PretrainedConfig,
@@ -1130,6 +1168,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         self.enable_return_routed_experts = False
         bm_ctx = get_build_model_context()
         self.is_spec_decoding = bm_ctx.num_spec_tokens > 0
+        self._quantized = bm_ctx.quant_config is not None and bm_ctx.quant_config.quant_method is not None
+        self._weight_coverage: Qwen3_5WeightCoverage | None = None
 
     def forward(
         self,
@@ -1324,18 +1364,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             layer_id = int(matches[0])
             return layer_id >= self.config.text_config.num_hidden_layers
 
-        # modify from vllm
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ('.qkv_proj', '.q_proj', 'q'),
-            ('.qkv_proj', '.k_proj', 'k'),
-            ('.qkv_proj', '.v_proj', 'v'),
-            ('.gate_up_proj', '.gate_proj', 0),
-            ('.gate_up_proj', '.up_proj', 1),
-            ('.in_proj_ba', '.in_proj_b', 'b'),
-            ('.in_proj_ba', '.in_proj_a', 'a'),
-        ]
-
+        coverage = self._weight_coverage
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
 
@@ -1351,24 +1380,65 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             if self.config.tie_word_embeddings and 'lm_head.weight' in name:
                 continue
 
-            for (param_name, weight_name, shard_id) in stacked_params_mapping:
+            for (param_name, weight_name, shard_id) in self.stacked_params_mapping:
                 if weight_name not in name:
                     continue
                 name = name.replace(weight_name, param_name)
                 param = params_dict[name]
                 load_weight(param, loaded_weight, shard_id=shard_id)
+                if coverage is not None:
+                    coverage.add(name, shard_id)
                 break
             else:
                 if '.qkv.' in name:
                     # vl attention
                     param = params_dict[name]
                     q, k, v = param.weight_spliter(loaded_weight)
-                    load_weight(param, q, shard_id='q')
-                    load_weight(param, k, shard_id='k')
-                    load_weight(param, v, shard_id='v')
+                    for shard_id, shard in zip('qkv', (q, k, v)):
+                        load_weight(param, shard, shard_id=shard_id)
+                        if coverage is not None:
+                            coverage.add(name, shard_id)
                 else:
                     param = params_dict[name]
                     load_weight(param, loaded_weight)
+                    if coverage is not None:
+                        coverage.add(name)
+
+    def _required_weight_shards(self) -> dict[str, tuple[Any, ...]]:
+        """Every parameter shard :meth:`load_weights` writes for inference on
+        this rank.
+
+        A tied ``lm_head`` is excluded: it is aliased to the input embeddings after loading. MTP is a separate model.
+        """
+        required = {}
+        for name, _ in self.named_parameters():
+            if self.config.tie_word_embeddings and name == 'lm_head.weight':
+                continue
+            stacked = [shard for param, _, shard in self.stacked_params_mapping if param in name]
+            if stacked:
+                required[name] = tuple(stacked)
+            elif '.qkv.' in name:
+                required[name] = ('q', 'k', 'v')
+            else:
+                required[name] = (None, )
+        return required
+
+    @contextmanager
+    def track_weight_coverage(self) -> Iterator[Qwen3_5WeightCoverage | None]:
+        """Record every parameter shard :meth:`load_weights` writes while
+        active.
+
+        Yields ``None`` where the record would be incomplete: subclasses with their own loaders, and quantized builds
+        whose loaders also write scale parameters.
+        """
+        if type(self) is not Qwen3_5ForConditionalGeneration or self._quantized:
+            yield None
+            return
+        self._weight_coverage = Qwen3_5WeightCoverage(self._required_weight_shards())
+        try:
+            yield self._weight_coverage
+        finally:
+            self._weight_coverage = None
 
     def get_input_processor(self) -> BaseModelInputProcessor:
         """Get input processor."""

@@ -626,6 +626,14 @@ class Engine(EngineBase):
         """Output vocabulary size from the resolved model configuration."""
         return self.model_config.vocab_size
 
+    async def get_prepared_image_config(self):
+        config = getattr(self.input_processor, 'config', None)
+        if getattr(config, 'model_type', None) == 'qwen3_5':
+            from lmdeploy.pytorch.models.qwen3_vl import Qwen3VLInputProcessor
+            if isinstance(self.input_processor, Qwen3VLInputProcessor):
+                return config
+        return None
+
     def p2p_initialize(self, init_request: DistServeInitRequest):
         return self.engine_conn.p2p_initialize(init_request)
 

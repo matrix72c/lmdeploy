@@ -189,6 +189,9 @@ class EngineWorkerBase:
         """Get the loaded model's output vocabulary size."""
         return self.engine.vocab_size
 
+    async def get_prepared_image_config(self):
+        return await self.engine.get_prepared_image_config()
+
     def get_schedule_metrics(self):
         """Get schedule metrics."""
         return self.engine.get_schedule_metrics()

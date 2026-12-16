@@ -20,11 +20,14 @@ from lmdeploy.serve.openai.errors import (
     create_request_error_response,
     request_error_payload,
 )
+from lmdeploy.serve.openai.prepared import read_prepared
 from lmdeploy.serve.openai.protocol import (
     GenerateReqFlatMetaOutput,
     GenerateReqInput,
     GenerateReqMetaOutput,
     GenerateReqOutput,
+    GenerateReqPreparedFlatMetaOutput,
+    GenerateReqPreparedMetaOutput,
 )
 from lmdeploy.serve.utils.request_cleanup import with_request_cleanup
 from lmdeploy.serve.utils.server_utils import validate_json_request
@@ -196,11 +199,20 @@ def register(router: APIRouter, server_context) -> None:
 
     @router.post('/generate', dependencies=[Depends(validate_json_request)])
     async def generate(request: GenerateReqInput, raw_request: Request = None):
-        error_check_ret = validate_request(request, server_context,
-                                           check_request)
-        if error_check_ret is not None:
-            return error_check_ret
+        error = validate_request(request, server_context, check_request)
+        if error is not None:
+            return error
+        return await _generate(request, raw_request)
 
+    @router.post('/generate/prepared')
+    async def generate_prepared(raw_request: Request):
+        try:
+            request, images = await read_prepared(raw_request, server_context, check_request)
+        except RequestError as e:
+            return create_request_error_response(e)
+        return await _generate(request, raw_request, prepared_images=images)
+
+    async def _generate(request: GenerateReqInput, raw_request: Request, **preprocess_kwargs):
         prompt = request.prompt
         input_ids = request.input_ids
         input_logprobs_requested = request.logprob_start_len >= 0
@@ -246,10 +258,21 @@ def register(router: APIRouter, server_context) -> None:
                 gen_config=gen_config,
                 do_preprocess=False,
                 media_io_kwargs=request.media_io_kwargs,
-                mm_processor_kwargs=request.mm_processor_kwargs)
+                mm_processor_kwargs=request.mm_processor_kwargs,
+                **preprocess_kwargs)
         except RequestError as e:
             return create_request_error_response(e)
+        input_digest = prepared_request.input_digest if 'prepared_images' in preprocess_kwargs else None
         result_generator = server_context.async_engine.generate(prepared_request, stream_response=True)
+
+        def create_meta(**fields):
+            nonlocal input_digest
+            if input_digest is None:
+                return meta_cls(**fields)
+            prepared_cls = GenerateReqPreparedFlatMetaOutput if flat else GenerateReqPreparedMetaOutput
+            meta = prepared_cls(input_digest=input_digest, **fields)
+            input_digest = None
+            return meta
 
         def create_generate_response(res,
                                           text,
@@ -263,7 +286,7 @@ def register(router: APIRouter, server_context) -> None:
                                           flat_top_logprobs=None):
             # only output router experts in last chunk
             routed_experts = None if finish_reason is None else routed_experts
-            meta = meta_cls(
+            meta = create_meta(
                 finish_reason=dict(
                     type=finish_reason) if finish_reason else None,
                 output_token_logprobs=logprobs,
@@ -388,7 +411,7 @@ def register(router: APIRouter, server_context) -> None:
                                                            request.top_logprobs_num)
                                       if request.top_logprobs_num else None)
 
-            meta = meta_cls(
+            meta = create_meta(
                 finish_reason=dict(
                     type=res.finish_reason) if res.finish_reason else None,
                 output_token_logprobs=output_token_logprobs or None,
