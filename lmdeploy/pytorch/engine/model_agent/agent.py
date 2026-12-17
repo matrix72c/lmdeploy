@@ -2043,14 +2043,14 @@ class BaseModelAgent:
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
+    def _finalize_updated_weights(self, weight_version: str | None = None):
         """Finalize module-specific weights and invalidate captured graphs."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
             process_weights_after_loading(target)
             torch.cuda.synchronize()
-        self._advance_rl_store_weight_version()
+        self._advance_rl_store_weight_version(version=weight_version)
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
@@ -2129,7 +2129,7 @@ class BaseModelAgent:
                     self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
 
                 def _post_hook():
-                    self._finalize_updated_weights()
+                    self._finalize_updated_weights(request.weight_version)
 
                 worker.update_weights_from_ipc(
                     self._checkpoint_engine_zmq_ctx,

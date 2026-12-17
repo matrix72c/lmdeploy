@@ -2480,12 +2480,22 @@ class TestCheckpointEngineWeightUpdate:
         agent.reset_graph_runner = lambda: events.append('reset_graph_runner')
         return agent
 
-    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch):
+    @pytest.mark.parametrize('store, body', [(False, {}), (True, {}), (True, {'weight_version': 'step-17'})])
+    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, body):
+        from lmdeploy.messages import KVTransferConfig
         from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
         agent = self._make_agent(events)
+        if store:
+            extra = dict(rl_weight_versioning=True, rl_share_across_engines=True, weight_version='old')
+            agent.cache_config.kv_transfer_config = KVTransferConfig(
+                kv_connector='MooncakeStoreConnector', kv_role='kv_both', kv_connector_extra_config=extra)
+            agent.kv_connector = None
+            agent.dist_config = SimpleNamespace(world_size=1)
+            agent.dist_ctx = SimpleNamespace(rank=0)
+            agent._rl_store_needs_shared_commit = True
 
         class _Context:
             pass
@@ -2510,11 +2520,16 @@ class TestCheckpointEngineWeightUpdate:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         request = UpdateWeightsFromIPCRequest(
-            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'})
+            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, **body)
 
         success, message = agent.update_weights_from_ipc(request)
 
         assert success is True
+        if store:
+            assert not agent._rl_store_needs_shared_commit
+            assert extra['weight_version'] != 'old'
+            if 'weight_version' in body:
+                assert extra['weight_version'] == body['weight_version']
         assert message == 'Succeeded to update weights from checkpoint-engine IPC.'
         assert agent._checkpoint_engine_zmq_ctx is context
         assert events == [
