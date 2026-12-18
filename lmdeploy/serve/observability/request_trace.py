@@ -373,8 +373,8 @@ class RequestTraceMiddleware:
         if root and (path == root or path.startswith(root + '/')):
             path = path[len(root):]
         if (not enabled() or scope['type'] != 'http' or scope.get('method') != 'POST'
-                or path not in ('/v1/chat/completions', '/v1/completions',
-                                            '/v1/responses', '/v1/messages', '/generate')):
+                or path not in ('/v1/chat/completions', '/v1/completions', '/v1/responses',
+                                '/v1/messages', '/generate', '/generate/prepared')):
             return await self.app(scope, receive, send)
         # HTTP correlation is read-only; prompt state and spans are independent.
         outcome = {'error': False, 'cancelled': False, 'traces': [], 'output_traces': {}, 'closed': False}

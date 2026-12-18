@@ -37,7 +37,7 @@ class DecisionOnlyMiddleware:
 
     UNSUPPORTED_ROUTES = frozenset({
         '/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-        '/generate', '/pooling', '/get_ppl',
+        '/generate', '/generate/prepared', '/pooling', '/get_ppl',
     })
 
     def __init__(self, app: ASGIApp) -> None:
@@ -77,6 +77,7 @@ class EngineSleepingMiddleware:
         ('POST', '/v1/decisions'),
         ('POST', '/v1/systemone'),
         ('POST', '/generate'),
+        ('POST', '/generate/prepared'),
     })
 
     def __init__(

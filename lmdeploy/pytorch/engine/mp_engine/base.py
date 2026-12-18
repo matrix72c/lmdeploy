@@ -39,6 +39,11 @@ class MPEngine(EngineBase):
         """Fetch the worker's output vocabulary size once for validation."""
         return self._collective_rpc('get_vocab_size')
 
+    async def get_prepared_image_config(self):
+        if not hasattr(self, '_prepared_image_config'):
+            self._prepared_image_config = await self._collective_rpc_async('get_prepared_image_config')
+        return self._prepared_image_config
+
     def _collective_rpc(self, func, *args, **kwargs):
         """Collective rpc call."""
         raise NotImplementedError('This method has not been implemented yet.')

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
 
@@ -41,7 +42,7 @@ from lmdeploy.vl.constants import Modality
 
 from .patch import add_prefix, get_build_model_context
 from .qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding as Qwen3_5VisionRotaryEmbedding
-from .qwen2_5_vl import Qwen2_5_VLVisionAttention as Qwen3_5VisionAttention
+from .qwen2_5_vl import Qwen2_5_VLVisionAttention
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5InputProcessor
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import DeployModelMixinV1, vlm_model
@@ -118,6 +119,35 @@ class Qwen3_5VisionMLP(nn.Module):
         return self.linear_fc2(self.act(self.linear_fc1(x)))
 
 
+class Qwen3_5VisionAttention(Qwen2_5_VLVisionAttention):
+
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                max_seqlen: int | None = None) -> torch.Tensor:
+        if max_seqlen is None:
+            return super().forward(hidden_states, cu_seqlens, rotary_pos_emb)
+
+        from lmdeploy.pytorch.kernels.cuda import apply_rotary_pos_emb
+        from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_varlen_func
+
+        q, k, v = self.qkv.split_qkv(self.qkv(hidden_states))
+        # Round each FP32 product before addition, as in eager vision RoPE.
+        q, k = apply_rotary_pos_emb(q, k, *rotary_pos_emb, enable_fp32_compute=True, enable_fp_fusion=False)
+        output = flash_attn_varlen_func(q,
+                                        k,
+                                        v,
+                                        cu_seqlens_q=cu_seqlens,
+                                        cu_seqlens_k=cu_seqlens,
+                                        max_seqlen_q=max_seqlen,
+                                        max_seqlen_k=max_seqlen,
+                                        softmax_scale=self.head_dim**-0.5,
+                                        causal=False,
+                                        num_splits=1)
+        return self.proj(output.reshape(hidden_states.size(0), -1))
+
+
 class Qwen3_5VisionBlock(nn.Module):
     """Vision block."""
 
@@ -139,11 +169,13 @@ class Qwen3_5VisionBlock(nn.Module):
     def forward(self,
                 hidden_states: torch.Tensor,
                 cu_seqlens: torch.Tensor,
-                rotary_pos_emb: torch.Tensor | None = None) -> torch.Tensor:
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                max_seqlen: int | None = None) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
+            max_seqlen=max_seqlen,
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
@@ -316,15 +348,26 @@ class Qwen3_5VisionModel(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor, rotary_pos_emb: torch.Tensor,
-                pos_embeds: torch.Tensor) -> torch.Tensor:
-        """forward."""
+    def forward(self,
+                hidden_states: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+                pos_embeds: torch.Tensor,
+                grid_thw: torch.Tensor | None = None) -> torch.Tensor:
+        max_seqlen = None
+        if getattr(self.config, 'use_fa3', False):
+            # Each frame is a separate sequence; grid_thw is still on the CPU.
+            max_seqlen = int(grid_thw[:, 1:].prod(-1).max())
+        else:
+            cos, sin = rotary_pos_emb
+            rotary_pos_emb = cos.to(hidden_states.dtype), sin.to(hidden_states.dtype)
+
         hidden_states = self.patch_embed(hidden_states)
         hidden_states = hidden_states + pos_embeds
         cu_seqlens = torch.nn.functional.pad(cu_seqlens, (1, 0), value=0)
 
-        for _, blk in enumerate(self.blocks):
-            hidden_states = blk(hidden_states, cu_seqlens=cu_seqlens, rotary_pos_emb=rotary_pos_emb)
+        for blk in self.blocks:
+            hidden_states = blk(hidden_states, cu_seqlens, rotary_pos_emb, max_seqlen=max_seqlen)
 
         hidden_states = self.merger(hidden_states)
 
@@ -1001,13 +1044,13 @@ class Qwen3_5Model(nn.Module):
             if pixel_values is not None:
                 dtype = inputs_embeds.dtype
                 pixel_values = pixel_values.to(dtype)
-                vis_pos_emb = (vis_pos_emb[0].to(dtype), vis_pos_emb[1].to(dtype))
 
                 # get image embeds and deepstack visual embeds
                 image_embeds = self.visual(pixel_values,
                                            cu_seqlens=vis_cu_seqlens,
                                            rotary_pos_emb=vis_pos_emb,
-                                           pos_embeds=pos_embeds)
+                                           pos_embeds=pos_embeds,
+                                           grid_thw=grid_thw)
 
                 # split image embeds per sample
                 split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
@@ -1048,6 +1091,31 @@ class Qwen3_5Model(nn.Module):
         return self.language_model.get_input_embeddings()
 
 
+class Qwen3_5WeightCoverage:
+    """Parameter shards written on this rank, against every shard the model
+    reads.
+
+    ``required`` maps each parameter name to the shard ids its loader takes (``None`` for a parameter loaded whole).
+    """
+
+    def __init__(self, required: dict[str, tuple[Any, ...]]):
+        self.required = required
+        self.loaded: set[tuple[str, Any]] = set()
+
+    def add(self, name: str, shard_id: Any = None):
+        self.loaded.add((name, shard_id))
+
+    def missing(self) -> list[str]:
+        """Names of parameters with an unwritten shard, with the shard ids
+        when the parameter is stacked."""
+        out = []
+        for name, shards in self.required.items():
+            lacking = [shard for shard in shards if (name, shard) not in self.loaded]
+            if lacking:
+                out.append(name if lacking == [None] else f'{name}{lacking}')
+        return out
+
+
 class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCudaGraphMixin):
     """ModelForCausalLM."""
 
@@ -1062,6 +1130,18 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             'up_proj',
         ],
     }
+
+    # modify from vllm
+    stacked_params_mapping = [
+        # (param_name, shard_name, shard_id)
+        ('.qkv_proj', '.q_proj', 'q'),
+        ('.qkv_proj', '.k_proj', 'k'),
+        ('.qkv_proj', '.v_proj', 'v'),
+        ('.gate_up_proj', '.gate_proj', 0),
+        ('.gate_up_proj', '.up_proj', 1),
+        ('.in_proj_ba', '.in_proj_b', 'b'),
+        ('.in_proj_ba', '.in_proj_a', 'a'),
+    ]
 
     def __init__(self,
                  config: PretrainedConfig,
@@ -1088,6 +1168,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         self.enable_return_routed_experts = False
         bm_ctx = get_build_model_context()
         self.is_spec_decoding = bm_ctx.num_spec_tokens > 0
+        self._quantized = bm_ctx.quant_config is not None and bm_ctx.quant_config.quant_method is not None
+        self._weight_coverage: Qwen3_5WeightCoverage | None = None
 
     def forward(
         self,
@@ -1282,18 +1364,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             layer_id = int(matches[0])
             return layer_id >= self.config.text_config.num_hidden_layers
 
-        # modify from vllm
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ('.qkv_proj', '.q_proj', 'q'),
-            ('.qkv_proj', '.k_proj', 'k'),
-            ('.qkv_proj', '.v_proj', 'v'),
-            ('.gate_up_proj', '.gate_proj', 0),
-            ('.gate_up_proj', '.up_proj', 1),
-            ('.in_proj_ba', '.in_proj_b', 'b'),
-            ('.in_proj_ba', '.in_proj_a', 'a'),
-        ]
-
+        coverage = self._weight_coverage
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
 
@@ -1309,24 +1380,65 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             if self.config.tie_word_embeddings and 'lm_head.weight' in name:
                 continue
 
-            for (param_name, weight_name, shard_id) in stacked_params_mapping:
+            for (param_name, weight_name, shard_id) in self.stacked_params_mapping:
                 if weight_name not in name:
                     continue
                 name = name.replace(weight_name, param_name)
                 param = params_dict[name]
                 load_weight(param, loaded_weight, shard_id=shard_id)
+                if coverage is not None:
+                    coverage.add(name, shard_id)
                 break
             else:
                 if '.qkv.' in name:
                     # vl attention
                     param = params_dict[name]
                     q, k, v = param.weight_spliter(loaded_weight)
-                    load_weight(param, q, shard_id='q')
-                    load_weight(param, k, shard_id='k')
-                    load_weight(param, v, shard_id='v')
+                    for shard_id, shard in zip('qkv', (q, k, v)):
+                        load_weight(param, shard, shard_id=shard_id)
+                        if coverage is not None:
+                            coverage.add(name, shard_id)
                 else:
                     param = params_dict[name]
                     load_weight(param, loaded_weight)
+                    if coverage is not None:
+                        coverage.add(name)
+
+    def _required_weight_shards(self) -> dict[str, tuple[Any, ...]]:
+        """Every parameter shard :meth:`load_weights` writes for inference on
+        this rank.
+
+        A tied ``lm_head`` is excluded: it is aliased to the input embeddings after loading. MTP is a separate model.
+        """
+        required = {}
+        for name, _ in self.named_parameters():
+            if self.config.tie_word_embeddings and name == 'lm_head.weight':
+                continue
+            stacked = [shard for param, _, shard in self.stacked_params_mapping if param in name]
+            if stacked:
+                required[name] = tuple(stacked)
+            elif '.qkv.' in name:
+                required[name] = ('q', 'k', 'v')
+            else:
+                required[name] = (None, )
+        return required
+
+    @contextmanager
+    def track_weight_coverage(self) -> Iterator[Qwen3_5WeightCoverage | None]:
+        """Record every parameter shard :meth:`load_weights` writes while
+        active.
+
+        Yields ``None`` where the record would be incomplete: subclasses with their own loaders, and quantized builds
+        whose loaders also write scale parameters.
+        """
+        if type(self) is not Qwen3_5ForConditionalGeneration or self._quantized:
+            yield None
+            return
+        self._weight_coverage = Qwen3_5WeightCoverage(self._required_weight_shards())
+        try:
+            yield self._weight_coverage
+        finally:
+            self._weight_coverage = None
 
     def get_input_processor(self) -> BaseModelInputProcessor:
         """Get input processor."""

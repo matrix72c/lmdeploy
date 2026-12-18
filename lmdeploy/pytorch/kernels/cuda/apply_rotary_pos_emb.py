@@ -139,7 +139,8 @@ def apply_rotary_pos_emb(q: Tensor,
                          q_embed: Tensor = None,
                          k_embed: Tensor = None,
                          complex_mode: bool = False,
-                         enable_fp32_compute: bool = False):
+                         enable_fp32_compute: bool = False,
+                         enable_fp_fusion: bool | None = None):
     """Apply rotary positional embedding on query and key.
 
     Args:
@@ -156,6 +157,7 @@ def apply_rotary_pos_emb(q: Tensor,
             cos/sin should be (seq_len, dim).
         enable_fp32_compute (bool): Compute Q/K and table products in FP32,
             then cast on store. Defaults to False.
+        enable_fp_fusion: Override Triton's multiply-add fusion for this launch only.
 
     Returns:
         tuple[Tensor, Tensor]: Embedded query and key.
@@ -228,6 +230,7 @@ def apply_rotary_pos_emb(q: Tensor,
                                          BLOCK_N=BLOCK_N,
                                          COMPLEX=complex_mode,
                                          ENABLE_FP32_COMPUTE=enable_fp32_compute,
+                                         enable_fp_fusion=enable_fp_fusion,
                                          num_warps=num_warps,
                                          num_stages=num_stages)
 
