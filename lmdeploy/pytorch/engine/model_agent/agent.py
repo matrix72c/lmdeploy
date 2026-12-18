@@ -6,7 +6,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
 from multiprocessing.reduction import ForkingPickler
@@ -2135,19 +2135,26 @@ class BaseModelAgent:
                         raise RuntimeError(reject_reason)
                     self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
 
-                # Only a model rebuilt empty must be covered whole; others may take partial updates.
-                model = self.patched_model.get_model() if self.patched_model is not None else None
-                track = getattr(model, 'track_weight_coverage', None)
-                if not getattr(self, '_weights_need_full_load', False) or track is None:
-                    track = nullcontext
-                with track() as coverage:
+                # Only a model rebuilt empty must be covered whole, target and
+                # draft alike; others may take partial updates.
+                coverages = []
+                with ExitStack() as stack:
+                    if getattr(self, '_weights_need_full_load', False):
+                        model = self.patched_model.get_model() if self.patched_model is not None else None
+                        for tag, target in [('main', model), ('draft', self.spec_agent.get_model())]:
+                            track = getattr(target, 'track_weight_coverage', None)
+                            if track is None:
+                                continue
+                            coverage = stack.enter_context(track())
+                            if coverage is not None:
+                                coverages.append((tag, coverage))
 
                     def _post_hook():
-                        if coverage is not None:
+                        for tag, coverage in coverages:
                             missing = coverage.missing()
                             if missing:
                                 raise RuntimeError(f'rank {self.rank}: the update left {len(missing)} parameters '
-                                                   f'of the empty model unwritten: {missing[:20]}')
+                                                   f'of the empty {tag} model unwritten: {missing[:20]}')
                         self._finalize_updated_weights(request.weight_version)
 
                     worker.update_weights_from_ipc(
