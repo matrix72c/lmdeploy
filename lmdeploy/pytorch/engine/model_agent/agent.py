@@ -2045,22 +2045,27 @@ class BaseModelAgent:
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
+    def _finalize_updated_weights(self, weight_version: str | None = None):
         """Finalize module-specific weights and invalidate captured graphs."""
+        started = time.perf_counter()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
             process_weights_after_loading(target)
             torch.cuda.synchronize()
-        self._advance_rl_store_weight_version()
+        processed = time.perf_counter()
+        self._advance_rl_store_weight_version(version=weight_version)
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
+        reset = time.perf_counter()
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
         if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
             self.warmup()
+        logger.info('Weights finalised: process %.1fs, graph reset %.1fs, warmup %.1fs', processed - started,
+                    reset - processed, time.perf_counter() - reset)
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
         """Return local readiness for checkpoint-engine CUDA IPC updates."""
@@ -2143,7 +2148,7 @@ class BaseModelAgent:
                             if missing:
                                 raise RuntimeError(f'rank {self.rank}: the update left {len(missing)} parameters '
                                                    f'of the empty model unwritten: {missing[:20]}')
-                        self._finalize_updated_weights()
+                        self._finalize_updated_weights(request.weight_version)
 
                     worker.update_weights_from_ipc(
                         self._checkpoint_engine_zmq_ctx,

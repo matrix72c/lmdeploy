@@ -573,6 +573,7 @@ class UpdateParamsRequest(BaseModel):
 class UpdateWeightsFromIPCRequest(BaseModel):
     """Receive checkpoint-engine CUDA IPC handles keyed by device UUID."""
     zmq_handles: dict[str, str]
+    weight_version: str | None = None
 
 
 class UpdateWeightsFromIPCStatus(BaseModel):
